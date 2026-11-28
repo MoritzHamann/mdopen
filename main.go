@@ -2,21 +2,29 @@ package main
 
 import (
 	"bytes"
-	"encoding/base64"
+	"context"
 	_ "embed"
+	"encoding/base64"
+	"errors"
 	"flag"
 	"fmt"
 	"html/template"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/parser"
 )
 
 //go:embed site.css
@@ -25,18 +33,21 @@ var css string
 //go:embed FiraCode.ttf
 var firaCodeTTF []byte
 
-var firaCodeFontFace string
-
-var mdConverter = goldmark.New(
-	goldmark.WithExtensions(extension.Table),
+var (
+	combinedCSS template.CSS
+	mdConverter = goldmark.New(
+		goldmark.WithExtensions(extension.GFM),
+		goldmark.WithParserOptions(parser.WithAutoHeadingID()),
+	)
 )
 
 func init() {
 	b64 := base64.StdEncoding.EncodeToString(firaCodeTTF)
-	firaCodeFontFace = fmt.Sprintf(
+	fontFace := fmt.Sprintf(
 		"@font-face{font-family:\"Fira Code\";src:url(data:font/truetype;base64,%s) format('truetype');font-weight:400;font-style:normal;}\n",
 		b64,
 	)
+	combinedCSS = template.CSS(fontFace + css)
 }
 
 var pageTemplate = template.Must(template.New("page").Parse(`<!DOCTYPE html>
@@ -61,12 +72,12 @@ type pageData struct {
 }
 
 func main() {
-	serve := false
-	flag.BoolVar(&serve, "serve", false, "Start a webserver instead of writing a file")
-	flag.BoolVar(&serve, "s", false, "Shorthand for --serve")
+	render := false
+	flag.BoolVar(&render, "render", false, "Render HTML to a file next to the markdown file instead of starting a server")
+	flag.BoolVar(&render, "r", false, "Shorthand for --render")
 
 	port := 8080
-	flag.IntVar(&port, "port", 8080, "Port for the webserver")
+	flag.IntVar(&port, "port", 8080, "Port for the webserver (0 for random available port)")
 	flag.IntVar(&port, "p", 8080, "Shorthand for --port")
 
 	flag.Usage = usage
@@ -76,20 +87,30 @@ func main() {
 		usage()
 		os.Exit(1)
 	}
-
-	filename := flag.Arg(0)
-
-	if serve {
-		runServer(filename, port)
-		return
+	if flag.NArg() > 1 {
+		fmt.Fprintf(os.Stderr, "error: expected a single markdown file, got %d arguments (flags must precede the filename)\n\n", flag.NArg())
+		usage()
+		os.Exit(1)
 	}
-
-	html, err := readAndRender(filename)
-	if err != nil {
+	if port < 0 || port > 65535 {
+		fmt.Fprintf(os.Stderr, "error: invalid port %d (must be between 0 and 65535)\n", port)
 		os.Exit(1)
 	}
 
-	writeAndOpen(html)
+	filename := flag.Arg(0)
+
+	if render {
+		if err := renderToFileAndOpen(filename); err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
+
+	if err := runServer(filename, port); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
 }
 
 func usage() {
@@ -98,103 +119,264 @@ func usage() {
 	flag.PrintDefaults()
 }
 
+func isFile(filename string) error {
+	info, err := os.Stat(filename)
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", filename, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%s is a directory, expected a markdown file", filename)
+	}
+	return nil
+}
+
+func pathToFileURL(path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	slashPath := filepath.ToSlash(absPath)
+	if strings.Contains(absPath, `\`) && !strings.HasPrefix(slashPath, "/") {
+		slashPath = strings.ReplaceAll(absPath, `\`, "/")
+	}
+	if !strings.HasPrefix(slashPath, "/") {
+		slashPath = "/" + slashPath
+	}
+	u := &url.URL{
+		Scheme: "file",
+		Path:   slashPath,
+	}
+	return u.String(), nil
+}
+
 func readAndRender(filename string) (string, error) {
 	md, err := os.ReadFile(filename)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error reading %s: %v\n", filename, err)
-		return "", fmt.Errorf("Unable to read file: %w", err)
+		return "", fmt.Errorf("reading %s: %w", filename, err)
 	}
 
-	html, err := convertAndRender(filename, md)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "error rendering page: %v\n", err)
-		return "", fmt.Errorf("Unable to convert and render file: %w", err)
-	}
-	
-	return html, nil
-}
-
-func convertAndRender(filename string, md []byte) (string, error) {
 	var buf bytes.Buffer
 	if err := mdConverter.Convert(md, &buf); err != nil {
-		return "", fmt.Errorf("converting markdown: %w", err)
+		return "", fmt.Errorf("converting %s: %w", filename, err)
 	}
 
 	var html bytes.Buffer
-	err := pageTemplate.Execute(&html, pageData{
+	if err := pageTemplate.Execute(&html, pageData{
 		Title: filepath.Base(filename),
-		CSS:   template.CSS(firaCodeFontFace + css),
+		CSS:   combinedCSS,
 		Body:  template.HTML(buf.String()),
-	})
-	return html.String(), err
+	}); err != nil {
+		return "", fmt.Errorf("rendering %s: %w", filename, err)
+	}
+
+	return html.String(), nil
 }
 
-// writeAndOpen writes the HTML to a temp file and opens it in the browser.
-func writeAndOpen(html string) {
-	tmpFile, err := os.CreateTemp("", "mdopen-*.html")
+func renderToFileAndOpen(filename string) error {
+	if err := isFile(filename); err != nil {
+		return err
+	}
+
+	html, err := readAndRender(filename)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "error creating temp file: %v\n", err)
-		os.Exit(1)
-	}
-	defer tmpFile.Close()
-
-	if _, err := tmpFile.WriteString(html); err != nil {
-		fmt.Fprintf(os.Stderr, "error writing temp file: %v\n", err)
-		os.Exit(1)
+		return err
 	}
 
-	path := tmpFile.Name()
+	path, err := writeHTMLBesideMarkdown(filename, html)
+	if err != nil {
+		return err
+	}
 	fmt.Printf("Wrote %s\n", path)
 
-	if err := openBrowser("file://" + path); err != nil {
-		fmt.Fprintf(os.Stderr, "error opening browser: %v\n", err)
-		os.Exit(1)
+	targetURL, err := pathToFileURL(path)
+	if err != nil {
+		return fmt.Errorf("building file URL: %w", err)
 	}
+
+	if err := openBrowser(targetURL); err != nil {
+		return fmt.Errorf("opening browser: %w", err)
+	}
+	return nil
 }
 
-// runServer starts an HTTP server that regenerates the page on every request.
-func runServer(filename string, port int) {
+// writeHTMLBesideMarkdown writes html to <dir>/<stem>.html, or <dir>/<stem>-N.html
+// if the file already exists.
+func writeHTMLBesideMarkdown(filename, html string) (outPath string, err error) {
+	baseDir := filepath.Dir(filename)
+	fullFileName := filepath.Base(filename)
+	fileName := strings.TrimSuffix(fullFileName, filepath.Ext(fullFileName))
+	if fileName == "" {
+		// Dotfiles like ".md" have Ext == base; keep base so we write ".md.html" instead of ".html".
+		fileName = fullFileName
+	}
+
+	var f *os.File
+	for n := 0; ; n++ {
+		name := fileName + ".html"
+		if n > 0 {
+			name = fmt.Sprintf("%s-%d.html", fileName, n)
+		}
+		candidate := filepath.Join(baseDir, name)
+		f, err = os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+		if err == nil {
+			outPath = candidate
+			break
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return "", fmt.Errorf("creating %s: %w", candidate, err)
+		}
+	}
+
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(outPath)
+		}
+	}()
+
+	if _, err = f.WriteString(html); err != nil {
+		return "", fmt.Errorf("writing %s: %w", outPath, err)
+	}
+	if err = f.Close(); err != nil {
+		return "", fmt.Errorf("closing %s: %w", outPath, err)
+	}
+	return outPath, nil
+}
+
+func newServerHandler(filename string) (http.Handler, error) {
+	absFile, err := filepath.Abs(filename)
+	if err != nil {
+		return nil, fmt.Errorf("resolving %s: %w", filename, err)
+	}
+
+	fileServer := http.FileServer(http.Dir(filepath.Dir(absFile)))
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
-			http.NotFound(w, r)
+			fileServer.ServeHTTP(w, r)
 			return
 		}
-		html, err := readAndRender(filename)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 			return
 		}
+
+		if err := isFile(absFile); err != nil {
+			fmt.Fprintf(os.Stderr, "error accessing %s: %v\n", absFile, err)
+			status := http.StatusInternalServerError
+			msg := "failed to access markdown file"
+			if errors.Is(err, os.ErrNotExist) {
+				status = http.StatusNotFound
+				msg = "markdown file not found"
+			}
+			if r.Method == http.MethodHead {
+				w.WriteHeader(status)
+				return
+			}
+			http.Error(w, msg, status)
+			return
+		}
+
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write([]byte(html))
+		w.Header().Set("Cache-Control", "no-store")
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+
+		html, err := readAndRender(absFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error rendering %s: %v\n", absFile, err)
+			if errors.Is(err, os.ErrNotExist) {
+				http.Error(w, "markdown file not found", http.StatusNotFound)
+				return
+			}
+			http.Error(w, "failed to render markdown file", http.StatusInternalServerError)
+			return
+		}
+
+		if _, err := io.WriteString(w, html); err != nil {
+			fmt.Fprintf(os.Stderr, "error writing response: %v\n", err)
+		}
 	})
 
-	addr := fmt.Sprintf(":%d", port)
-	url := fmt.Sprintf("http://localhost:%d", port)
+	return mux, nil
+}
 
-	fmt.Printf("Serving on %s\n", url)
-
-	// Open browser after a short delay
-	go func() {
-		openBrowser(url)
-	}()
-
-	// Graceful shutdown on Ctrl+C
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
-
-	server := &http.Server{Addr: addr, Handler: mux}
-
-	go func() {
-		<-sigCh
-		fmt.Println("\nShutting down...")
-		server.Close()
-	}()
-
-	if err := server.ListenAndServe(); err != http.ErrServerClosed {
-		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
-		os.Exit(1)
+// runServer starts a loopback HTTP server that regenerates the page on every request.
+func runServer(filename string, port int) error {
+	if err := isFile(filename); err != nil {
+		return err
 	}
+
+	handler, err := newServerHandler(filename)
+	if err != nil {
+		return err
+	}
+
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("listening on %s: %w", addr, err)
+	}
+
+	actualPort := ln.Addr().(*net.TCPAddr).Port
+	serverURL := fmt.Sprintf("http://localhost:%d", actualPort)
+	fmt.Printf("Serving %s on %s\n", filename, serverURL)
+
+	go func() {
+		if err := openBrowser(serverURL); err != nil {
+			fmt.Fprintf(os.Stderr, "warning: could not open browser: %v\n", err)
+		}
+	}()
+
+	server := &http.Server{
+		Handler: handler,
+	}
+
+	// sigCtx.Done() will fire if Ctrl-c was pressed
+	sigCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	// srvCtx.Done() will also fire when Ctrl-c was pressed.
+	srvCtx, srvCancel := context.WithCancel(sigCtx)
+	defer srvCancel()
+
+	shutdownDone := make(chan struct{})
+
+	// this gouroutine will wait till either ctrl-c is pressed or the server already
+	// exits. If Ctrl-c was pressed (sigCtx.Error != nil), it starts a 5s graceful
+	// shutdown, otherwise just returns (server already stopped).
+	go func() {
+		defer close(shutdownDone)
+		<-srvCtx.Done()
+		if sigCtx.Err() == nil {
+			return
+		}
+		fmt.Println("\nShutting down...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		// calling Shutdown() will stop Serve() immediately
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "shutdown error: %v\n", err)
+		}
+	}()
+
+	err = server.Serve(ln)
+	// if the server exists unexpectedly, this will stop the goroutine.
+	// in the case of ctrl-c, the goroutine has already stopped, but it
+	// will clean up the context
+	srvCancel()
+
+	// waits till the goroutine stopped
+	<-shutdownDone
+
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("server error: %w", err)
+	}
+	return nil
 }
 
 // openBrowser opens the given URL in the system default browser.
@@ -210,5 +392,11 @@ func openBrowser(url string) error {
 	default:
 		return fmt.Errorf("unsupported OS: %s", runtime.GOOS)
 	}
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() {
+		_ = cmd.Wait()
+	}()
+	return nil
 }
