@@ -115,17 +115,20 @@ func main() {
 
 func usage() {
 	fmt.Fprintf(os.Stderr, "Usage: mdopen [flags] <markdown-file>\n\n")
-	fmt.Fprintf(os.Stderr, "Flags:\n")
+	fmt.Fprintln(os.Stderr, "Flags:")
 	flag.PrintDefaults()
 }
 
-func isFile(filename string) error {
+func ensureIsFile(filename string) error {
 	info, err := os.Stat(filename)
 	if err != nil {
 		return fmt.Errorf("reading %s: %w", filename, err)
 	}
 	if info.IsDir() {
 		return fmt.Errorf("%s is a directory, expected a markdown file", filename)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("%s is not a regular file", filename)
 	}
 	return nil
 }
@@ -136,9 +139,6 @@ func pathToFileURL(path string) (string, error) {
 		return "", err
 	}
 	slashPath := filepath.ToSlash(absPath)
-	if strings.Contains(absPath, `\`) && !strings.HasPrefix(slashPath, "/") {
-		slashPath = strings.ReplaceAll(absPath, `\`, "/")
-	}
 	if !strings.HasPrefix(slashPath, "/") {
 		slashPath = "/" + slashPath
 	}
@@ -173,7 +173,7 @@ func readAndRender(filename string) (string, error) {
 }
 
 func renderToFileAndOpen(filename string) error {
-	if err := isFile(filename); err != nil {
+	if err := ensureIsFile(filename); err != nil {
 		return err
 	}
 
@@ -182,13 +182,37 @@ func renderToFileAndOpen(filename string) error {
 		return err
 	}
 
-	path, err := writeHTMLBesideMarkdown(filename, html)
+	outPath, err := findAvailableFileName(filename)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Wrote %s\n", path)
 
-	targetURL, err := pathToFileURL(path)
+	out, err := os.OpenFile(outPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	if err != nil {
+		return fmt.Errorf("creating %s: %w", outPath, err)
+	}
+
+	// Remove the file again if the write or the close fails: a partial HTML
+	// file next to the Markdown file is worse than no file.
+	committed := false
+	defer func() {
+		if !committed {
+			_ = out.Close()
+			_ = os.Remove(outPath)
+		}
+	}()
+
+	if err := writeHTML(out, html); err != nil {
+		return fmt.Errorf("writing %s: %w", outPath, err)
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("closing %s: %w", outPath, err)
+	}
+	committed = true
+
+	fmt.Printf("Wrote %s\n", outPath)
+
+	targetURL, err := pathToFileURL(outPath)
 	if err != nil {
 		return fmt.Errorf("building file URL: %w", err)
 	}
@@ -199,48 +223,39 @@ func renderToFileAndOpen(filename string) error {
 	return nil
 }
 
-// writeHTMLBesideMarkdown writes html to <dir>/<stem>.html, or <dir>/<stem>-N.html
-// if the file already exists.
-func writeHTMLBesideMarkdown(filename, html string) (outPath string, err error) {
-	baseDir := filepath.Dir(filename)
-	fullFileName := filepath.Base(filename)
+// findAvailableFileName returns <dir>/<stem>.html, or <dir>/<stem>-N.html if
+// the file already exists. It does not create the file.
+func findAvailableFileName(originalName string) (string, error) {
+	baseDir := filepath.Dir(originalName)
+	fullFileName := filepath.Base(originalName)
 	fileName := strings.TrimSuffix(fullFileName, filepath.Ext(fullFileName))
 	if fileName == "" {
 		// Dotfiles like ".md" have Ext == base; keep base so we write ".md.html" instead of ".html".
 		fileName = fullFileName
 	}
 
-	var f *os.File
 	for n := 0; ; n++ {
 		name := fileName + ".html"
 		if n > 0 {
 			name = fmt.Sprintf("%s-%d.html", fileName, n)
 		}
 		candidate := filepath.Join(baseDir, name)
-		f, err = os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
-		if err == nil {
-			outPath = candidate
-			break
+		_, err := os.Stat(candidate)
+		if errors.Is(err, os.ErrNotExist) {
+			return candidate, nil
 		}
-		if !errors.Is(err, os.ErrExist) {
-			return "", fmt.Errorf("creating %s: %w", candidate, err)
-		}
-	}
-
-	defer func() {
 		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(outPath)
+			return "", fmt.Errorf("checking %s: %w", candidate, err)
 		}
-	}()
+	}
+}
 
-	if _, err = f.WriteString(html); err != nil {
-		return "", fmt.Errorf("writing %s: %w", outPath, err)
+// writeHTML writes html to w. It does not close w.
+func writeHTML(w io.Writer, html string) error {
+	if _, err := io.WriteString(w, html); err != nil {
+		return err
 	}
-	if err = f.Close(); err != nil {
-		return "", fmt.Errorf("closing %s: %w", outPath, err)
-	}
-	return outPath, nil
+	return nil
 }
 
 func newServerHandler(filename string) (http.Handler, error) {
@@ -258,11 +273,12 @@ func newServerHandler(filename string) (http.Handler, error) {
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, http.StatusText(http.StatusMethodNotAllowed), http.StatusMethodNotAllowed)
 			return
 		}
 
-		if err := isFile(absFile); err != nil {
+		if err := ensureIsFile(absFile); err != nil {
 			fmt.Fprintf(os.Stderr, "error accessing %s: %v\n", absFile, err)
 			status := http.StatusInternalServerError
 			msg := "failed to access markdown file"
@@ -306,7 +322,7 @@ func newServerHandler(filename string) (http.Handler, error) {
 
 // runServer starts a loopback HTTP server that regenerates the page on every request.
 func runServer(filename string, port int) error {
-	if err := isFile(filename); err != nil {
+	if err := ensureIsFile(filename); err != nil {
 		return err
 	}
 
@@ -322,7 +338,7 @@ func runServer(filename string, port int) error {
 	}
 
 	actualPort := ln.Addr().(*net.TCPAddr).Port
-	serverURL := fmt.Sprintf("http://localhost:%d", actualPort)
+	serverURL := fmt.Sprintf("http://127.0.0.1:%d", actualPort)
 	fmt.Printf("Serving %s on %s\n", filename, serverURL)
 
 	go func() {
@@ -345,8 +361,8 @@ func runServer(filename string, port int) error {
 
 	shutdownDone := make(chan struct{})
 
-	// this gouroutine will wait till either ctrl-c is pressed or the server already
-	// exits. If Ctrl-c was pressed (sigCtx.Error != nil), it starts a 5s graceful
+	// this goroutine will wait till either ctrl-c is pressed or the server already
+	// exits. If Ctrl-c was pressed (sigCtx.Err() != nil), it starts a 5s graceful
 	// shutdown, otherwise just returns (server already stopped).
 	go func() {
 		defer close(shutdownDone)
@@ -365,7 +381,7 @@ func runServer(filename string, port int) error {
 	}()
 
 	err = server.Serve(ln)
-	// if the server exists unexpectedly, this will stop the goroutine.
+	// if the server exits unexpectedly, this will stop the goroutine.
 	// in the case of ctrl-c, the goroutine has already stopped, but it
 	// will clean up the context
 	srvCancel()
@@ -380,23 +396,22 @@ func runServer(filename string, port int) error {
 }
 
 // openBrowser opens the given URL in the system default browser.
-func openBrowser(url string) error {
+func openBrowser(targetURL string) error {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "darwin":
-		cmd = exec.Command("open", url)
+		cmd = exec.Command("open", targetURL)
 	case "linux":
-		cmd = exec.Command("xdg-open", url)
+		cmd = exec.Command("xdg-open", targetURL)
 	case "windows":
-		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", url)
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
 	default:
 		return fmt.Errorf("unsupported OS: %s", runtime.GOOS)
 	}
-	if err := cmd.Start(); err != nil {
+	// redirecting cmd's stderr own's stderr
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
 		return err
 	}
-	go func() {
-		_ = cmd.Wait()
-	}()
 	return nil
 }

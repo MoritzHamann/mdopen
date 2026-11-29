@@ -1,6 +1,9 @@
 package main
 
 import (
+	"bytes"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -80,59 +83,77 @@ func TestPathToFileURL(t *testing.T) {
 	}
 }
 
-func TestWriteHTMLBesideMarkdown(t *testing.T) {
+func TestFindAvailableFileName(t *testing.T) {
 	dir := t.TempDir()
-	mdPath := filepath.Join(dir, "notes.md")
 
-	p0, err := writeHTMLBesideMarkdown(mdPath, "<h1>v0</h1>")
-	if err != nil {
-		t.Fatalf("first write failed: %v", err)
-	}
-	if p0 != filepath.Join(dir, "notes.html") {
-		t.Errorf("got %q, want %q", p0, filepath.Join(dir, "notes.html"))
-	}
-
-	p1, err := writeHTMLBesideMarkdown(mdPath, "<h1>v1</h1>")
-	if err != nil {
-		t.Fatalf("second write failed: %v", err)
-	}
-	if p1 != filepath.Join(dir, "notes-1.html") {
-		t.Errorf("got %q, want %q", p1, filepath.Join(dir, "notes-1.html"))
-	}
-
-	p2, err := writeHTMLBesideMarkdown(mdPath, "<h1>v2</h1>")
-	if err != nil {
-		t.Fatalf("third write failed: %v", err)
-	}
-	if p2 != filepath.Join(dir, "notes-2.html") {
-		t.Errorf("got %q, want %q", p2, filepath.Join(dir, "notes-2.html"))
+	tests := []struct {
+		name string
+		md   string
+		want []string
+	}{
+		{
+			name: "existing files get numbered names",
+			md:   "notes.md",
+			want: []string{"notes.html", "notes-1.html", "notes-2.html"},
+		},
+		{
+			name: "extensionless markdown file",
+			md:   "README",
+			want: []string{"README.html", "README-1.html"},
+		},
+		{
+			name: "dotfile markdown file",
+			md:   ".md",
+			want: []string{".md.html"},
+		},
 	}
 
-	content, err := os.ReadFile(p2)
-	if err != nil {
-		t.Fatalf("reading output HTML: %v", err)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mdPath := filepath.Join(dir, tc.md)
+			for i, want := range tc.want {
+				wantPath := filepath.Join(dir, want)
+				got, err := findAvailableFileName(mdPath)
+				if err != nil {
+					t.Fatalf("round %d: %v", i, err)
+				}
+				if got != wantPath {
+					t.Errorf("round %d: got %q, want %q", i, got, wantPath)
+				}
+				// Occupy the name so that the next round picks the next one.
+				if err := os.WriteFile(got, []byte("<h1>v</h1>"), 0o644); err != nil {
+					t.Fatalf("round %d: occupying %s: %v", i, got, err)
+				}
+			}
+		})
 	}
-	if string(content) != "<h1>v2</h1>" {
-		t.Errorf("got %q, want %q", string(content), "<h1>v2</h1>")
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestWriteHTML(t *testing.T) {
+	var buf bytes.Buffer
+	if err := writeHTML(&buf, "<p>hi</p>"); err != nil {
+		t.Fatalf("writeHTML failed: %v", err)
+	}
+	if got, want := buf.String(), "<p>hi</p>"; got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 
-	// Extensionless markdown filename
-	noExtPath := filepath.Join(dir, "README")
-	pNoExt, err := writeHTMLBesideMarkdown(noExtPath, "<p>readme</p>")
-	if err != nil {
-		t.Fatalf("extensionless write failed: %v", err)
-	}
-	if pNoExt != filepath.Join(dir, "README.html") {
-		t.Errorf("got %q, want %q", pNoExt, filepath.Join(dir, "README.html"))
+	sentinel := errors.New("disk full")
+	if err := writeHTML(errWriter{err: sentinel}, "<p>hi</p>"); !errors.Is(err, sentinel) {
+		t.Errorf("writeHTML error = %v, want %v", err, sentinel)
 	}
 }
 
 func TestIsFile(t *testing.T) {
 	dir := t.TempDir()
-	if err := isFile(dir); err == nil {
+	if err := ensureIsFile(dir); err == nil {
 		t.Error("expected error for directory, got nil")
 	}
-	if err := isFile(filepath.Join(dir, "missing.md")); err == nil {
+	if err := ensureIsFile(filepath.Join(dir, "missing.md")); err == nil {
 		t.Error("expected error for missing file, got nil")
 	}
 
@@ -140,7 +161,7 @@ func TestIsFile(t *testing.T) {
 	if err := os.WriteFile(file, []byte("# ok"), 0o600); err != nil {
 		t.Fatalf("writing test file: %v", err)
 	}
-	if err := isFile(file); err != nil {
+	if err := ensureIsFile(file); err != nil {
 		t.Errorf("unexpected error for valid file: %v", err)
 	}
 }
